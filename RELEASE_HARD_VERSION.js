@@ -2,7 +2,7 @@
 // @name         Open edX InVideoQuiz — Navigator PRO HARD
 // @author       airmagicty
 // @namespace    https://example.local/
-// @version      4.8.1
+// @version      4.8.2
 // @description  Навигация Open edX, запуск видео и перемотка с вопросами InVideoQuiz и без них
 // @match        *://*/*
 // @grant        none
@@ -623,6 +623,7 @@
         panel.setAttribute('aria-label', 'Navigator PRO');
         panel.innerHTML = `
             <div class="qn-header">
+                <button type="button" id="qn-start" title="Воспроизвести видео" aria-label="Воспроизвести видео">▶</button>
                 <button type="button" class="qn-icon" id="quiz-nav-collapse" aria-controls="quiz-nav-content"></button>
                 <strong>Navigator <span>PRO</span></strong>
                 <button type="button" class="qn-icon" id="quiz-nav-close" title="Закрыть панель" aria-label="Закрыть панель">×</button>
@@ -634,6 +635,10 @@
             <div id="quiz-nav-content"></div>`;
         const content = panel.querySelector('#quiz-nav-content');
         const status = panel.querySelector('#quiz-video-status');
+        panel.querySelector('#qn-start').onclick = () => {
+            if (questions.length) playVideo(questionPlayer(questions[currentQuestionIndex]));
+            else content.querySelector('#qn-play').click();
+        };
         const toggle = panel.querySelector('#quiz-nav-collapse');
         function renderState() {
             panel.classList.toggle('qn-compact', collapsed);
@@ -950,6 +955,7 @@
         #quiz-audit-panel-pro button:disabled { opacity:.55; cursor:default; }
         #quiz-audit-panel-pro :focus-visible { outline:2px solid #95d8ff; outline-offset:2px; }
         #quiz-audit-panel-pro .qn-icon { width:30px; height:30px; padding:0; font-size:19px; background:transparent; color:#cad2ea; border:0; }
+        #quiz-audit-panel-pro #qn-start { width:36px; padding:0; color:#82e7d2; }
         #quiz-audit-panel-pro #qn-pass { background:#74e3c9; border-color:transparent; color:#092c29; }
         #quiz-audit-panel-pro #qn-next { background:#344372; border-color:#5367a1; }
         #quiz-audit-panel-pro #quiz-nav-content { margin-top:12px; padding-top:12px; border-top:1px solid #343b50; }
