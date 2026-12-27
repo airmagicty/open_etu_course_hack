@@ -2,7 +2,7 @@
 // @name         Open edX InVideoQuiz — Navigator PRO EXPERIMENTAL
 // @author       airmagicty
 // @namespace    https://example.local/
-// @version      4.9.1
+// @version      4.9.2
 // @description  Навигация Open edX, запуск видео и перемотка с вопросами InVideoQuiz и без них
 // @match        *://*/*
 // @grant        none
@@ -204,6 +204,14 @@
     }
 
     let actionId = 0;
+
+    function isQuestionPause(video) {
+        if (!video || !video.paused || video.ended) return false;
+        const second = Math.floor(video.currentTime);
+        return questions.some(q => Math.floor(q.time) === second &&
+            getVideoForQuestion(q) === video);
+    }
+
     async function playVideo(player, target = null) {
         const id = ++actionId;
         const status = document.getElementById('quiz-video-status');
@@ -238,6 +246,7 @@
                 await delay(100);
                 if (id !== actionId) return false;
             }
+            let wasPlaying = !video.paused && !video.ended;
             if (target !== null) {
                 const seconds = target === 'end' ? video.duration - CONFIG.finalJumpSeconds : target;
                 const limit = Number.isFinite(video.duration) ? video.duration : Infinity;
@@ -246,6 +255,10 @@
             while (video.paused || video.seeking || video.ended) {
                 if (playError) throw playError;
                 if (video.error || Date.now() >= expires) throw new Error('Запуск или перемотка не подтверждены');
+                if (!video.paused && !video.ended) wasPlaying = true;
+                // InVideoQuiz сам ставит видео на паузу, когда время доходит до вопроса.
+                // Такая пауза — ожидаемый результат перехода, а не ошибка запуска.
+                if (wasPlaying && isQuestionPause(video)) break;
                 await delay(100);
                 if (id !== actionId) return false;
             }
