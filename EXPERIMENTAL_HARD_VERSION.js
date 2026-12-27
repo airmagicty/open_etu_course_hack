@@ -2,7 +2,7 @@
 // @name         Open edX InVideoQuiz — Navigator PRO EXPERIMENTAL
 // @author       airmagicty
 // @namespace    https://example.local/
-// @version      4.9.0
+// @version      4.9.1
 // @description  Навигация Open edX, запуск видео и перемотка с вопросами InVideoQuiz и без них
 // @match        *://*/*
 // @grant        none
@@ -250,7 +250,7 @@
                 if (id !== actionId) return false;
             }
             status.textContent = '';
-            return true;
+            return video;
         } catch (error) {
             log.warn('Ошибка плеера:', error);
             status.textContent = error.name === 'NotAllowedError'
@@ -563,10 +563,12 @@
     async function jumpToVideoEnd() {
         const q = questions[currentQuestionIndex];
         if (!q) return;
-        if (await playVideo(questionPlayer(q), 'end')) {
+        const video = await playVideo(questionPlayer(q), 'end');
+        if (video) {
             isAtVideoEnd = true;
             updatePanel();
         }
+        return video;
     }
 
     function navigateRelative(direction, autoScroll = true) {
@@ -615,6 +617,16 @@
         return started;
     }
 
+    function advanceUnit(status) {
+        const next = document.querySelector('.sequence-nav-button.button-next:not(:disabled):not(.disabled):not([aria-disabled="true"])');
+        if (!next) {
+            status.textContent = 'Переход к следующей части недоступен.';
+            return;
+        }
+        status.textContent = '';
+        next.click();
+    }
+
     function setupLectureRun(panel, status) {
         const button = panel.querySelector('#qn-auto');
         const resume = panel.querySelector('#qn-resume');
@@ -643,6 +655,47 @@
             } finally {
                 resume.hidden = true;
                 resume.onclick = null;
+            }
+        }
+
+        async function finishLecture(signal) {
+            // Последние вопросы могли быть пропущены как уже решённые.
+            currentQuestionIndex = questions.length - 1;
+            const video = await jumpToVideoEnd();
+            signal.throwIfAborted();
+            if (!video) return;
+            status.textContent = 'Финал · Жду окончания видео…';
+            const listeners = new AbortController();
+            const options = { signal: listeners.signal };
+            const activeUnit = document.querySelector('[aria-controls="seq_content"][aria-selected="true"]');
+            let advanced = false;
+            let timeout;
+            try {
+                // Open edX иногда сам нажимает «Далее» при завершении ролика.
+                document.addEventListener('click', event => {
+                    if (event.target.closest?.('.sequence-nav-button.button-next')) advanced = true;
+                }, { ...options, capture: true });
+                await new Promise((resolve, reject) => {
+                    const failed = () => reject(new Error('Не удалось дождаться окончания видео.'));
+                    signal.addEventListener('abort', () => reject(signal.reason), options);
+                    video.addEventListener('ended', resolve, options);
+                    video.addEventListener('error', failed, options);
+                    timeout = setTimeout(failed, 60000);
+                    if (video.error) failed();
+                    else if (video.ended) resolve();
+                });
+                // Даём штатному обработчику ended завершить переход.
+                await delay(350);
+                signal.throwIfAborted();
+                if (!panel.isConnected || !video.isConnected) return;
+                if (advanced || (activeUnit && !activeUnit.matches('[aria-selected="true"]'))) {
+                    status.textContent = '';
+                    return;
+                }
+                advanceUnit(status);
+            } finally {
+                clearTimeout(timeout);
+                listeners.abort();
             }
         }
 
@@ -679,7 +732,7 @@
                     await waitForAnswer(q, signal);
                 }
                 signal.throwIfAborted();
-                status.textContent = 'Обход вопросов завершён.';
+                await finishLecture(signal);
             } catch (error) {
                 if (!signal.aborted) status.textContent = 'Автопроход остановлен. ' + error.message;
             } finally {
@@ -812,15 +865,7 @@
             observer.disconnect();
             panel.remove();
         };
-        panel.querySelector('#qn-next').onclick = () => {
-            const next = document.querySelector('.sequence-nav-button.button-next:not(:disabled):not(.disabled):not([aria-disabled="true"])');
-            if (!next) {
-                status.textContent = 'Переход к следующей части недоступен.';
-                return;
-            }
-            status.textContent = '';
-            next.click();
-        };
+        panel.querySelector('#qn-next').onclick = () => advanceUnit(status);
     }
 
     function updatePanel() {
