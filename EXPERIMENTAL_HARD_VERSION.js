@@ -1,15 +1,16 @@
 // ==UserScript==
-// @name         Open edX InVideoQuiz — Navigator PRO v4.7 (Quiz + Video)
+// @name         Open edX InVideoQuiz — Navigator PRO v4.8 (Quiz + Video)
 // @author       airmagicty
 // @namespace    https://example.local/
-// @version      4.7.0
+// @version      4.8.0
 // @description  Навигация Open edX, запуск видео и перемотка с вопросами InVideoQuiz и без них
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
 
-(async () => {
+(async function startNavigator(collapsed) {
     'use strict';
+    collapsed ??= true;
 
     const CONFIG = {
         panelId: 'quiz-audit-panel-pro',
@@ -605,223 +606,113 @@
     // Создание панели
     // ---------------------------------------------------------
 
-    function createVideoControls(content, players) {
-        const select = document.createElement('select');
-        select.style.cssText = 'width:100%;margin-bottom:10px;color:#222;background:white;';
-        players.forEach((player, index) => {
-            const title = player.closest('.xblock')?.querySelector('h3')?.textContent.trim();
-            select.add(new Option(title || 'Видео ' + (index + 1), index));
-        });
-        content.appendChild(select);
-        const run = target => {
-            const player = players[select.selectedIndex];
-            player.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            playVideo(player, target);
-        };
-        function button(label, handler) {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.textContent = label;
-            btn.style.cssText = 'cursor:pointer;background:#2d2d44;color:white;padding:7px;border:0;border-radius:5px;margin:3px;';
-            btn.addEventListener('click', handler);
-            content.appendChild(btn);
-        }
-        button('▶ Воспроизвести', () => run(null));
-        const seconds = document.createElement('input');
-        seconds.type = 'number';
-        seconds.min = '0';
-        seconds.value = '0';
-        seconds.setAttribute('aria-label', 'Позиция в секундах');
-        seconds.style.cssText = 'width:70px;color:#222;background:white;';
-        content.appendChild(seconds);
-        button('Перейти (с)', () => {
-            if (seconds.value !== '' && seconds.reportValidity()) run(seconds.valueAsNumber);
-        });
-        button('Финал ▶', () => run('end'));
-    }
-
     function createPanel() {
         const players = [...document.querySelectorAll(playerSelector)];
         if (!questions.length && !players.length) return;
-        const oldPanel = document.getElementById(CONFIG.panelId);
-        if (oldPanel) oldPanel.remove();
+        document.getElementById(CONFIG.panelId)?.remove();
 
-        const panel = document.createElement('div');
+        const panel = document.createElement('section');
         panel.id = CONFIG.panelId;
-        Object.assign(panel.style, {
-            position: 'fixed', bottom: '20px', left: '20px', width: '500px',
-            maxHeight: '75vh', overflowY: 'auto', zIndex: '999999',
-            background: '#1a1a2e', color: '#eee', padding: '16px',
-            border: '2px solid #2d2d44', borderRadius: '12px',
-            boxShadow: '0 10px 40px rgba(0,0,0,.6)', fontFamily: 'Arial, sans-serif',
-            fontSize: '13px', transition: 'all 0.3s ease'
-        });
-
-        const header = document.createElement('div');
-        header.innerHTML = `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                    <strong style="font-size:15px;color:#ffd93d;white-space:nowrap;">🎯 Navigator PRO</strong>
-                    <span style="font-size:11px;color:#bbb;white-space:nowrap;">${questions.length ? questions.length + ' вопросов' : 'Видео без вопросов'}</span>
-                </div>
-
-                <div style="display:flex;align-items:center;gap:5px;">
-                    <div id="quiz-nav-compact-controls" style="display:flex;gap:4px;">
-                        <button id="quiz-nav-compact-prev" title="К первому вопросу"
-                            style="cursor:pointer;border:0;background:#2d2d44;color:#eee;border-radius:5px;padding:4px 7px;font-size:11px;font-weight:bold;">◀ К первому</button>
-                        <button id="quiz-nav-compact-next" title="Следующий вопрос"
-                            style="cursor:pointer;border:0;background:#2d2d44;color:#eee;border-radius:5px;padding:4px 7px;font-size:11px;font-weight:bold;">След ▶</button>
-                        <button id="quiz-nav-compact-brute" title="Перебор вариантов"
-                            style="cursor:pointer;border:0;background:#dc2626;color:#fff;border-radius:5px;padding:4px 7px;font-size:11px;font-weight:bold;">🔍 Перебор</button>
-                    </div>
-
-                    <button id="quiz-nav-collapse" title="Развернуть панель"
-                        style="cursor:pointer;border:0;background:#2d2d44;color:#eee;border-radius:5px;padding:4px 9px;font-size:14px;">+</button>
-                    <button id="quiz-nav-close" title="Закрыть панель"
-                        style="cursor:pointer;border:0;background:#2d2d44;color:#eee;border-radius:5px;padding:4px 9px;font-size:14px;">×</button>
-                </div>
+        panel.setAttribute('aria-label', 'Navigator PRO');
+        panel.innerHTML = `
+            <div class="qn-header">
+                <button type="button" class="qn-icon" id="quiz-nav-collapse" aria-controls="quiz-nav-content"></button>
+                <strong>Navigator <span>PRO</span></strong>
+                <button type="button" class="qn-icon" id="quiz-nav-close" title="Закрыть панель" aria-label="Закрыть панель">×</button>
+                <button type="button" id="qn-pass" title="Запустить видео и перейти к финалу">▶ Пройти</button>
+                <button type="button" id="qn-next" title="Следующая часть курса">Далее →</button>
             </div>
-        `;
-        panel.appendChild(header);
+            <div id="quiz-video-status" role="status"></div>
+            <div id="quiz-nav-content"></div>`;
+        const content = panel.querySelector('#quiz-nav-content');
+        const status = panel.querySelector('#quiz-video-status');
+        const toggle = panel.querySelector('#quiz-nav-collapse');
+        function renderState() {
+            panel.classList.toggle('qn-compact', collapsed);
+            content.hidden = collapsed;
+            toggle.textContent = collapsed ? '+' : '−';
+            toggle.title = collapsed ? 'Развернуть панель' : 'Свернуть панель';
+            toggle.setAttribute('aria-label', toggle.title);
+            toggle.setAttribute('aria-expanded', String(!collapsed));
+        }
+        toggle.onclick = () => {
+            collapsed = !collapsed;
+            renderState();
+        };
+        renderState();
+        document.body.appendChild(panel);
 
-        const status = document.createElement('div');
-        status.id = 'quiz-video-status';
-        status.setAttribute('role', 'status');
-        status.style.color = '#ffd93d';
-        panel.appendChild(status);
+        let selectedPlayer;
+        if (questions.length) {
+            selectedPlayer = () => questionPlayer(questions[currentQuestionIndex]);
+            updatePanel();
+        } else {
+            content.innerHTML = `
+                <label for="qn-video">Видео без вопросов</label>
+                <select id="qn-video"></select>
+                <div class="qn-tools">
+                    <button type="button" id="qn-play">▶ Воспроизвести</button>
+                    <input type="number" id="qn-time" aria-label="Позиция в секундах" min="0" required value="0">
+                    <button type="button" id="qn-seek">Перейти (с)</button>
+                    <button type="button" id="qn-end">Финал ▶</button>
+                </div>`;
+            const select = content.querySelector('select');
+            players.forEach((player, index) => {
+                const title = player.closest('.xblock')?.querySelector('h3')?.textContent.trim();
+                select.add(new Option(title || 'Видео ' + (index + 1), index));
+            });
+            selectedPlayer = () => players[select.selectedIndex];
+            const seconds = content.querySelector('input');
+            content.querySelector('#qn-play').onclick = () => run(null);
+            content.querySelector('#qn-seek').onclick = () => {
+                if (seconds.reportValidity()) run(seconds.valueAsNumber);
+            };
+            content.querySelector('#qn-end').onclick = () => run('end');
+        }
 
-        const content = document.createElement('div');
-        content.id = 'quiz-nav-content';
-        panel.appendChild(content);
-
-        let isCollapsed = questions.length > 0;
-        content.style.display = 'none';
-        panel.style.width = 'auto';
-        panel.style.maxWidth = 'calc(100vw - 40px)';
-        panel.style.padding = '8px 10px';
-
-        const collapseBtn = header.querySelector('#quiz-nav-collapse');
-        const compactControls = header.querySelector('#quiz-nav-compact-controls');
-
-        const updateCollapseState = () => {
-            content.style.display = isCollapsed ? 'none' : 'block';
-            compactControls.style.display = isCollapsed && questions.length ? 'flex' : 'none';
-            collapseBtn.textContent = isCollapsed ? '+' : '−';
-            collapseBtn.title = isCollapsed ? 'Развернуть панель' : 'Свернуть панель';
-            panel.style.width = isCollapsed ? 'auto' : '500px';
-            panel.style.padding = isCollapsed ? '8px 10px' : '16px';
+        function run(target) {
+            const player = selectedPlayer();
+            player?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return playVideo(player, target);
+        }
+        const pass = panel.querySelector('#qn-pass');
+        pass.onclick = async () => {
+            pass.disabled = true;
+            try {
+                if (await run('end') && questions.length && isAtLastQuestion()) {
+                    isAtVideoEnd = true;
+                    updatePanel();
+                }
+            } finally {
+                pass.disabled = false;
+            }
         };
 
-        collapseBtn.addEventListener('click', () => {
-            isCollapsed = !isCollapsed;
-            updateCollapseState();
+        // Open edX меняет содержимое урока без перезагрузки документа.
+        const anchor = players[0] || questions[0].element;
+        const observer = new MutationObserver(() => {
+            if (!panel.isConnected) return observer.disconnect();
+            if (anchor.isConnected) return;
+            observer.disconnect();
+            actionId++;
+            panel.remove();
+            startNavigator(collapsed);
         });
-
-        header.querySelector('#quiz-nav-compact-prev').addEventListener('click', () => {
-            navigateRelative(-1, true);
-        });
-
-        header.querySelector('#quiz-nav-compact-next').addEventListener('click', () => {
-            navigateRelative(1, true);
-        });
-
-        header.querySelector('#quiz-nav-compact-brute').addEventListener('click', () => {
-            const q = questions[currentQuestionIndex];
-            if (q && !q.bruteState.isRunning) bruteForceQuestion(q);
-        });
-
-        header.querySelector('#quiz-nav-close').addEventListener('click', () => panel.style.display = 'none');
-
-        updateCollapseState();
-        document.body.appendChild(panel);
-        if (questions.length) updatePanel();
-        else createVideoControls(content, players);
-    }
-
-    // ---------------------------------------------------------
-    // Обновление подписей и доступности кнопок навигации
-    // ---------------------------------------------------------
-
-    function updateNavigationLabels() {
-        const atFirst = isAtFirstQuestion();
-        const atLast = isAtLastQuestion();
-
-        // ── Компактная кнопка "Предыдущий" ──
-        const compactPrev = document.getElementById('quiz-nav-compact-prev');
-        if (compactPrev) {
-            compactPrev.textContent = atFirst ? '◀ К первому' : '◀ Пред';
-            compactPrev.title = atFirst ? 'Открыть первый вопрос' : 'Предыдущий вопрос';
-            compactPrev.style.background = '#2d2d44';
-            compactPrev.style.cursor = 'pointer';
-            compactPrev.style.opacity = '1';
-            compactPrev.disabled = false;
-        }
-
-        // ── Компактная кнопка "Следующий" / "Финал" / "Конец" ──
-        const compactNext = document.getElementById('quiz-nav-compact-next');
-        if (compactNext) {
-            if (!atLast) {
-                compactNext.textContent = 'След ▶';
-                compactNext.title = 'Следующий вопрос';
-                compactNext.style.background = '#2d2d44';
-                compactNext.style.cursor = 'pointer';
-                compactNext.style.opacity = '1';
-                compactNext.disabled = false;
-            } else if (!isAtVideoEnd) {
-                compactNext.textContent = '⏭ Финал';
-                compactNext.title = 'Перейти к концу видео (предпоследняя секунда)';
-                compactNext.style.background = '#0ea5e9';
-                compactNext.style.cursor = 'pointer';
-                compactNext.style.opacity = '1';
-                compactNext.disabled = false;
-            } else {
-                compactNext.textContent = '⏭ Конец';
-                compactNext.title = 'Видео завершено';
-                compactNext.style.background = '#374151';
-                compactNext.style.cursor = 'default';
-                compactNext.style.opacity = '0.6';
-                compactNext.disabled = true;
+        observer.observe(document.body, { childList: true, subtree: true });
+        panel.querySelector('#quiz-nav-close').onclick = () => {
+            observer.disconnect();
+            panel.remove();
+        };
+        panel.querySelector('#qn-next').onclick = () => {
+            const next = document.querySelector('.sequence-nav-button.button-next:not(:disabled):not(.disabled):not([aria-disabled="true"])');
+            if (!next) {
+                status.textContent = 'Переход к следующей части недоступен.';
+                return;
             }
-        }
-
-        // ── Полная кнопка "Предыдущий" ──
-        const fullPrev = document.getElementById('quiz-nav-full-prev');
-        if (fullPrev) {
-            fullPrev.textContent = atFirst ? '◀ К первому' : '◀ Предыдущий';
-            fullPrev.title = atFirst ? 'Открыть первый вопрос' : 'Предыдущий вопрос';
-        }
-
-        // ── Полная кнопка "Следующий" / "Финал" / "Конец" ──
-        const fullNext = document.getElementById('quiz-nav-full-next');
-        if (fullNext) {
-            if (!atLast) {
-                fullNext.textContent = 'Следующий ▶';
-                fullNext.title = 'Следующий вопрос';
-                fullNext.disabled = false;
-                fullNext.style.cursor = 'pointer';
-                fullNext.style.opacity = '1';
-                fullNext.style.background = '#2d2d44';
-            } else if (!isAtVideoEnd) {
-                fullNext.textContent = '⏭ Финал';
-                fullNext.title = 'Перейти к концу видео (предпоследняя секунда)';
-                fullNext.disabled = false;
-                fullNext.style.cursor = 'pointer';
-                fullNext.style.opacity = '1';
-                fullNext.style.background = '#0ea5e9';
-            } else {
-                fullNext.textContent = '⏭ Конец';
-                fullNext.title = 'Видео завершено';
-                fullNext.disabled = true;
-                fullNext.style.cursor = 'default';
-                fullNext.style.opacity = '0.6';
-                fullNext.style.background = '#374151';
-            }
-        }
+            status.textContent = '';
+            next.click();
+        };
     }
-
-    // ---------------------------------------------------------
-    // Обновление панели
-    // ---------------------------------------------------------
 
     function updatePanel() {
         const panel = document.getElementById(CONFIG.panelId);
@@ -829,12 +720,11 @@
         const content = panel.querySelector('#quiz-nav-content');
         if (!content) return;
 
-        updateNavigationLabels();
         content.innerHTML = '';
 
         const infoBar = document.createElement('div');
         infoBar.style.cssText = `display: flex; gap: 8px; margin-bottom: 10px; padding: 6px 10px; background: #16213e; border-radius: 6px; font-size: 11px; color: #888; align-items: center;`;
-        infoBar.innerHTML = `<span>Стоп после 1-го успеха: <b style="color:#4ade80;">${CONFIG.stopOnFirstCorrect ? 'ДА' : 'НЕТ'}</b></span>`;
+        infoBar.innerHTML = `<span>Вопрос ${currentQuestionIndex + 1} из ${questions.length} · Стоп после 1-го успеха: <b style="color:#4ade80;">${CONFIG.stopOnFirstCorrect ? 'ДА' : 'НЕТ'}</b></span>`;
         const playBtn = document.createElement('button');
         playBtn.textContent = '▶ Воспроизвести';
         playBtn.addEventListener('click', () => playVideo(questionPlayer(questions[currentQuestionIndex])));
@@ -1012,6 +902,46 @@
 
     const style = document.createElement('style');
     style.textContent = `
+        #quiz-audit-panel-pro {
+            position:fixed; bottom:16px; left:16px; z-index:999999; width:496px;
+            max-width:calc(100vw - 32px); max-height:75vh; overflow:auto;
+            background:#151927; color:#f3f5ff; border:1px solid #383f56; border-radius:16px;
+            box-shadow:0 12px 36px #06091945; padding:14px; color-scheme:dark;
+            font:14px/1.4 "Segoe UI",Arial,sans-serif; text-align:left;
+        }
+        #quiz-audit-panel-pro, #quiz-audit-panel-pro * { box-sizing:border-box; }
+        #quiz-audit-panel-pro.qn-compact { width:max-content; padding:9px; }
+        #quiz-audit-panel-pro .qn-header, #quiz-audit-panel-pro .qn-tools {
+            display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+        }
+        #quiz-audit-panel-pro .qn-header strong { font:700 15px "Segoe UI",sans-serif; color:#fff; margin-right:auto; }
+        #quiz-audit-panel-pro .qn-header span { color:#82e7d2; font-size:11px; letter-spacing:1px; }
+        #quiz-audit-panel-pro :is(button,input,select) {
+            margin:0; height:36px; min-height:0; min-width:0; width:auto; padding:0 12px;
+            font:600 13px/1.2 "Segoe UI",Arial,sans-serif; text-transform:none; letter-spacing:normal;
+            border:1px solid #404961; border-radius:9px; background:#282f44; color:#f5f7ff;
+            box-shadow:none; text-shadow:none; transition:filter .15s;
+        }
+        #quiz-audit-panel-pro button { cursor:pointer; white-space:nowrap; }
+        #quiz-audit-panel-pro button:hover:not(:disabled) { filter:brightness(1.2); }
+        #quiz-audit-panel-pro button:disabled { opacity:.55; cursor:default; }
+        #quiz-audit-panel-pro :focus-visible { outline:2px solid #95d8ff; outline-offset:2px; }
+        #quiz-audit-panel-pro .qn-icon { width:30px; height:30px; padding:0; font-size:19px; background:transparent; color:#cad2ea; border:0; }
+        #quiz-audit-panel-pro #qn-pass { background:#74e3c9; border-color:transparent; color:#092c29; }
+        #quiz-audit-panel-pro #qn-next { background:#344372; border-color:#5367a1; }
+        #quiz-audit-panel-pro #quiz-nav-content { margin-top:12px; padding-top:12px; border-top:1px solid #343b50; }
+        #quiz-audit-panel-pro #quiz-nav-content[hidden] { display:none; }
+        #quiz-audit-panel-pro label { display:block; font:600 12px "Segoe UI",sans-serif; color:#b5bfd8; margin:0 0 7px; }
+        #quiz-audit-panel-pro select, #quiz-audit-panel-pro input { background:#101421; font-weight:400; }
+        #quiz-audit-panel-pro select { width:100%; margin-bottom:12px; }
+        #quiz-audit-panel-pro input { width:76px; padding:0 8px; }
+        #quiz-audit-panel-pro .qn-tools button { flex:auto; }
+        #quiz-video-status:not(:empty) { margin-top:8px; color:#ffda90; font-size:13px; }
+        @media(max-width:470px) {
+            #quiz-audit-panel-pro .qn-header strong { display:none; }
+            #quiz-audit-panel-pro #qn-pass { margin-left:auto; }
+            #quiz-audit-panel-pro .qn-header { gap:4px; }
+        }
         .quiz-navigator-active { outline: 3px solid rgba(255, 217, 61, .6) !important; transition: outline 0.3s ease; }
         .quiz-navigator-highlight { animation: quizNavigatorPulse .7s ease-in-out 4; }
         .quiz-navigator-correct { outline: 3px solid #22c55e !important; box-shadow: 0 0 20px rgba(34, 197, 94, .3); }
@@ -1021,7 +951,8 @@
         #quiz-nav-content::-webkit-scrollbar-track { background: #1a1a2e; }
         #quiz-nav-content::-webkit-scrollbar-thumb { background: #2d2d44; border-radius: 2px; }
     `;
-    document.head.appendChild(style);
+    style.id = 'quiz-nav-style';
+    if (!document.getElementById(style.id)) document.head.appendChild(style);
 
     createPanel();
 })();
