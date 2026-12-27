@@ -2,7 +2,7 @@
 // @name         Open edX InVideoQuiz — Navigator PRO EXPERIMENTAL
 // @author       airmagicty
 // @namespace    https://example.local/
-// @version      4.8.1
+// @version      4.9.0
 // @description  Навигация Open edX, запуск видео и перемотка с вопросами InVideoQuiz и без них
 // @match        *://*/*
 // @grant        none
@@ -364,13 +364,22 @@
     // Перебор вариантов
     // ---------------------------------------------------------
 
-    async function bruteForceQuestion(question) {
+    async function bruteForceQuestion(question, signal) {
         if (question.bruteState.isRunning) {
             log.warn('Перебор уже выполняется для этого вопроса');
             return;
         }
 
         question.bruteState.isRunning = true;
+        try {
+            await runAttempts(question, signal);
+        } finally {
+            question.bruteState.isRunning = false;
+            updatePanel();
+        }
+    }
+
+    async function runAttempts(question, signal) {
         question.bruteState.results = [];
         question.bruteState.foundCorrect = false;
         question.bruteState.correctCombinations = [];
@@ -378,7 +387,6 @@
         const problem = getProblem(question);
         if (!problem) {
             log.fail('Problem не найден в DOM');
-            question.bruteState.isRunning = false;
             return;
         }
 
@@ -386,6 +394,14 @@
         showProblem(problem);
         scrollToProblem(problem);
         updatePanel();
+
+        async function submitAndWait() {
+            signal?.throwIfAborted();
+            if (!submitAnswer(problem) && signal) return 'unknown';
+            await delay(900);
+            signal?.throwIfAborted();
+            return checkResult(problem);
+        }
 
         log.info(`━━━ Начинаем перебор ━━━`);
         log.info(`Вопрос: "${question.question}"`);
@@ -400,11 +416,10 @@
                 const i = order[step];
                 log.info(`Проверка варианта ${i + 1}/${total} (шаг ${step + 1}/${order.length}): "${question.options[i].text}"`);
 
+                signal?.throwIfAborted();
                 selectOption(problem, i);
-                submitAnswer(problem);
-                await new Promise(r => setTimeout(r, 900));
-
-                const result = checkResult(problem);
+                const result = await submitAndWait();
+                if (signal && result === 'unknown') return;
                 question.bruteState.results.push({ optionIndex: i, result });
 
                 if (result === 'correct') {
@@ -440,11 +455,10 @@
                 const comboText = combo.map(idx => `"${question.options[idx].text}"`).join(' + ');
                 log.info(`Проверка комбинации ${i + 1}/${combinations.length}: [${combo.join(',')}] → ${comboText}`);
 
+                signal?.throwIfAborted();
                 selectCombination(problem, combo);
-                submitAnswer(problem);
-                await new Promise(r => setTimeout(r, 900));
-
-                const result = checkResult(problem);
+                const result = await submitAndWait();
+                if (signal && result === 'unknown') return;
                 question.bruteState.results.push({ combination: combo, result });
 
                 if (result === 'correct') {
@@ -465,6 +479,7 @@
             }
         }
 
+        signal?.throwIfAborted();
         clearHighlight(problem);
 
         if (question.bruteState.correctCombinations.length > 0) {
@@ -474,8 +489,7 @@
             } else {
                 selectCombination(problem, bestCombo);
             }
-            submitAnswer(problem);
-            await new Promise(r => setTimeout(r, 900));
+            if (!signal || !CONFIG.stopOnFirstCorrect) await submitAndWait();
 
             problem.classList.add('quiz-navigator-correct');
             highlightCorrectOptions(problem, question, bestCombo);
@@ -495,8 +509,6 @@
             log.fail(`━━━ ИТОГ: правильные ответы не найдены (проверено ${question.bruteState.results.length} вариантов) ━━━`);
         }
 
-        question.bruteState.isRunning = false;
-        updatePanel();
     }
 
     // ---------------------------------------------------------
@@ -596,10 +608,96 @@
         showProblem(problem);
         if (autoScroll) scrollToProblem(problem);
 
-        await playVideo(questionPlayer(question), question.time + CONFIG.seekOffset);
+        const started = await playVideo(questionPlayer(question), question.time + CONFIG.seekOffset);
         problem.classList.add('quiz-navigator-highlight');
         setTimeout(() => problem.classList.remove('quiz-navigator-highlight'), 3000);
         updatePanel();
+        return started;
+    }
+
+    function setupLectureRun(panel, status) {
+        const button = panel.querySelector('#qn-auto');
+        const resume = panel.querySelector('#qn-resume');
+        let session;
+
+        function stop() {
+            if (!session) return;
+            session.abort();
+            actionId++;
+            status.textContent = 'Автопроход остановлен.';
+            button.disabled = true;
+        }
+
+        async function waitForAnswer(q, signal) {
+            status.textContent = `Вопрос ${currentQuestionIndex + 1}. Ответьте вручную и отправьте ответ. Если результат не распознан, нажмите «Продолжить».`;
+            let confirmed = false;
+            resume.onclick = () => { confirmed = true; };
+            resume.hidden = false;
+            try {
+                while (!confirmed) {
+                    signal.throwIfAborted();
+                    const problem = getProblem(q);
+                    if (problem && checkResult(problem) === 'correct') break;
+                    await delay(200);
+                }
+            } finally {
+                resume.hidden = true;
+                resume.onclick = null;
+            }
+        }
+
+        button.onclick = async () => {
+            if (session) return stop();
+            if (questions.some(q => q.bruteState.isRunning)) {
+                status.textContent = 'Дождитесь окончания ручного перебора.';
+                return;
+            }
+            session = new AbortController();
+            const { signal } = session;
+            button.textContent = '■ Стоп';
+            panel.classList.add('qn-running');
+            try {
+                for (const [index, q] of questions.entries()) {
+                    signal.throwIfAborted();
+                    const problem = getProblem(q);
+                    if (!problem) throw new Error(`Вопрос ${index + 1} не найден`);
+                    if (checkResult(problem) === 'correct') continue;
+                    const started = await goToQuestion(index);
+                    signal.throwIfAborted();
+                    if (!started) return;
+                    getVideoForQuestion(q)?.pause();
+                    status.textContent = `Авто · Вопрос ${index + 1} из ${questions.length}`;
+                    const fields = problem.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+                    const mixed = problem.querySelector('input[type="text"], input[type="number"], textarea, select') ||
+                        (q.questionType === 'radio' && new Set([...fields].map(field => field.name)).size > 1);
+                    if (!mixed && fields.length === q.options.length && q.options.length &&
+                        ['radio', 'checkbox'].includes(q.questionType)) {
+                        await bruteForceQuestion(q, signal);
+                        signal.throwIfAborted();
+                        if (q.bruteState.foundCorrect) continue;
+                    }
+                    await waitForAnswer(q, signal);
+                }
+                signal.throwIfAborted();
+                status.textContent = 'Обход вопросов завершён.';
+            } catch (error) {
+                if (!signal.aborted) status.textContent = 'Автопроход остановлен. ' + error.message;
+            } finally {
+                session = null;
+                button.disabled = false;
+                button.textContent = '▶ Пройти';
+                panel.classList.remove('qn-running');
+            }
+        };
+        // Пока идёт обход, исключаем конкурирующую перемотку и повторные отправки.
+        panel.addEventListener('click', event => {
+            if (!session) return;
+            const target = event.target.closest('button');
+            if (target?.matches('#quiz-nav-close, #qn-next')) return stop();
+            if (target?.matches('#qn-auto, #qn-resume, #quiz-nav-collapse')) return;
+            event.stopImmediatePropagation();
+        }, true);
+        return stop;
     }
 
     // ---------------------------------------------------------
@@ -623,10 +721,11 @@
         panel.setAttribute('aria-label', 'Navigator PRO');
         panel.innerHTML = `
             <div class="qn-header">
+                <button type="button" id="qn-start" title="Воспроизвести видео" aria-label="Воспроизвести видео">▶</button>
                 <button type="button" class="qn-icon" id="quiz-nav-collapse" aria-controls="quiz-nav-content"></button>
                 <strong>Navigator <span>PRO</span></strong>
                 <button type="button" class="qn-icon" id="quiz-nav-close" title="Закрыть панель" aria-label="Закрыть панель">×</button>
-                ${questions.length ? '<div id="quiz-nav-compact-controls"></div>' :
+                ${questions.length ? '<div id="quiz-nav-compact-controls"></div><button type="button" id="qn-auto">▶ Пройти</button><button type="button" id="qn-resume" hidden>Продолжить</button>' :
                     '<button type="button" id="qn-pass" title="Запустить видео и перейти к финалу">▶ Пройти</button>'}
                 <button type="button" id="qn-next" title="Следующая часть курса">Далее →</button>
             </div>
@@ -634,6 +733,10 @@
             <div id="quiz-nav-content"></div>`;
         const content = panel.querySelector('#quiz-nav-content');
         const status = panel.querySelector('#quiz-video-status');
+        panel.querySelector('#qn-start').onclick = () => {
+            if (questions.length) playVideo(questionPlayer(questions[currentQuestionIndex]));
+            else content.querySelector('#qn-play').click();
+        };
         const toggle = panel.querySelector('#quiz-nav-collapse');
         function renderState() {
             panel.classList.toggle('qn-compact', collapsed);
@@ -650,6 +753,7 @@
         renderState();
         document.body.appendChild(panel);
 
+        const stopRun = questions.length ? setupLectureRun(panel, status) : null;
         if (questions.length) {
             updatePanel();
         } else {
@@ -692,8 +796,12 @@
         // Open edX меняет содержимое урока без перезагрузки документа.
         const anchor = players[0] || questions[0].element;
         const observer = new MutationObserver(() => {
-            if (!panel.isConnected) return observer.disconnect();
+            if (!panel.isConnected) {
+                stopRun?.();
+                return observer.disconnect();
+            }
             if (anchor.isConnected) return;
+            stopRun?.();
             observer.disconnect();
             actionId++;
             panel.remove();
@@ -950,7 +1058,11 @@
         #quiz-audit-panel-pro button:disabled { opacity:.55; cursor:default; }
         #quiz-audit-panel-pro :focus-visible { outline:2px solid #95d8ff; outline-offset:2px; }
         #quiz-audit-panel-pro .qn-icon { width:30px; height:30px; padding:0; font-size:19px; background:transparent; color:#cad2ea; border:0; }
-        #quiz-audit-panel-pro #qn-pass { background:#74e3c9; border-color:transparent; color:#092c29; }
+        #quiz-audit-panel-pro #qn-start { width:36px; padding:0; color:#82e7d2; }
+        #quiz-audit-panel-pro :is(#qn-pass,#qn-auto) { background:#74e3c9; border-color:transparent; color:#092c29; }
+        #quiz-audit-panel-pro.qn-running #qn-auto { background:#ff8c91; color:#401018; }
+        #quiz-audit-panel-pro #qn-resume[hidden], #quiz-audit-panel-pro.qn-running #quiz-nav-compact-controls { display:none; }
+        #quiz-audit-panel-pro.qn-running :is(#qn-start,#quiz-nav-content button) { opacity:.5; cursor:default; }
         #quiz-audit-panel-pro #qn-next { background:#344372; border-color:#5367a1; }
         #quiz-audit-panel-pro #quiz-nav-content { margin-top:12px; padding-top:12px; border-top:1px solid #343b50; }
         #quiz-audit-panel-pro #quiz-nav-content[hidden] { display:none; }
