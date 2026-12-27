@@ -1,20 +1,19 @@
 // ==UserScript==
-// @name         Open edX InVideoQuiz — Navigator PRO v4.6 (Multi-Select + Debug + Collapsible + Final Jump)
+// @name         Open edX InVideoQuiz — Navigator PRO v4.7 (Quiz + Video)
 // @author       airmagicty
 // @namespace    https://example.local/
-// @version      4.6.0
-// @description  Контролируемый перебор вариантов (radio + checkbox) с компактной сворачиваемой панелью, блокировкой "След" на последнем вопросе и финальным переходом на предпоследнюю секунду видео
+// @version      4.7.0
+// @description  Навигация Open edX, запуск видео и перемотка с вопросами InVideoQuiz и без них
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
 
-(() => {
+(async () => {
     'use strict';
 
     const CONFIG = {
         panelId: 'quiz-audit-panel-pro',
         videoSearchTimeout: 5000,
-        pauseBeforeQuestion: false,
         seekOffset: 0,
         stopOnFirstCorrect: true,
         debug: true,
@@ -30,12 +29,23 @@
         debug: (...args) => { if (CONFIG.debug) console.log('%c[QuizNavigator] 🐛', 'color:#60a5fa', ...args); },
     };
 
-    const config = window.InVideoQuizXBlock?.config;
-
-    if (!config) {
-        console.error('[QuizNavigator] InVideoQuizXBlock.config не найден');
-        return;
-    }
+    const playerSelector = '.video[id^="video_"], .xblock-student_view-video .video';
+    if (location.hostname !== 'open.etu.ru' && !window.InVideoQuizXBlock &&
+        !document.querySelector('.xblock, .course-wrapper')) return;
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const deadline = Date.now() + CONFIG.videoSearchTimeout;
+    let config;
+    // В обычном Video XBlock нет InVideoQuiz. Дождёмся также поздней загрузки заданий.
+    do {
+        config = window.InVideoQuizXBlock?.config;
+        const ids = Object.values(config || {}).flatMap(markers => Object.values(markers));
+        if (ids.length && ids.every(id => getProblem({ problemId: id }))) break;
+        if (!ids.length && document.querySelector(playerSelector) &&
+            !document.querySelector('.xblock-student_view-invideoquiz, [data-problem-id]')) break;
+        await delay(200);
+    } while (Date.now() < deadline);
+    config = window.InVideoQuizXBlock?.config || {};
+    if (!Object.keys(config).length && !document.querySelector(playerSelector)) return;
 
     const questions = [];
     let currentQuestionIndex = 0;
@@ -156,7 +166,8 @@
 
     function getVideoForQuestion(question) {
         const videos = getVideoElements();
-        if (!videos.length) return null;
+        const player = document.getElementById('video_' + question.videoId);
+        if (player) return player.querySelector('video');
         if (videos.length === 1) return videos[0];
         const block = document.querySelector(`[data-videoid="${question.videoId}"]`);
         if (block) {
@@ -166,7 +177,7 @@
                 if (video) return video;
             }
         }
-        return videos[0];
+        return videos[question.videoOrder] || null;
     }
 
     function getProblem(question) {
@@ -191,22 +202,66 @@
         problem.classList.add('quiz-navigator-active');
     }
 
-    function seekVideo(video, time) {
-        return new Promise((resolve, reject) => {
-            if (!video) { reject(new Error('Видео не найдено')); return; }
-            const targetTime = Math.max(0, time + CONFIG.seekOffset);
-            if (video.readyState < 1) {
-                const handler = () => {
-                    video.removeEventListener('loadedmetadata', handler);
-                    try { video.currentTime = targetTime; resolve(video); }
-                    catch (error) { reject(error); }
-                };
-                video.addEventListener('loadedmetadata', handler);
-                return;
+    let actionId = 0;
+    async function playVideo(player, target = null) {
+        const id = ++actionId;
+        const status = document.getElementById('quiz-video-status');
+        status.textContent = 'Запуск видео…';
+        const expires = Date.now() + CONFIG.videoSearchTimeout;
+        try {
+            if (!player) throw new Error('Плеер не найден');
+            const media = () => player.matches('video') ? player : player.querySelector('video');
+            let video = media();
+            if (!video || video.paused || video.ended) {
+                const button = player.querySelector('.video_control.play:not(:disabled):not([aria-disabled="true"])')
+                    || player.querySelector('.btn-play:not([aria-hidden="true"])');
+                button?.click();
+                video = media();
             }
-            try { video.currentTime = targetTime; resolve(video); }
-            catch (error) { reject(error); }
-        });
+            while (!video && Date.now() < expires) {
+                await delay(100);
+                if (id !== actionId) return false;
+                video = media();
+            }
+            if (!video) throw new Error('Плеер не создал элемент video');
+
+            // play() вызывается в обработчике клика, до ожидания метаданных HLS.
+            let playError;
+            if (video.paused || video.ended) {
+                video.play()?.catch(error => { playError = error; });
+            }
+            while (video.readyState < 1 || (target === 'end' && !Number.isFinite(video.duration))) {
+                if (video.error) throw new Error('Ошибка загрузки видео');
+                if (playError) throw playError;
+                if (Date.now() >= expires) throw new Error('Не удалось дождаться метаданных видео');
+                await delay(100);
+                if (id !== actionId) return false;
+            }
+            if (target !== null) {
+                const seconds = target === 'end' ? video.duration - CONFIG.finalJumpSeconds : target;
+                const limit = Number.isFinite(video.duration) ? video.duration : Infinity;
+                video.currentTime = Math.max(0, Math.min(seconds, limit));
+            }
+            while (video.paused || video.seeking || video.ended) {
+                if (playError) throw playError;
+                if (video.error || Date.now() >= expires) throw new Error('Запуск или перемотка не подтверждены');
+                await delay(100);
+                if (id !== actionId) return false;
+            }
+            status.textContent = '';
+            return true;
+        } catch (error) {
+            log.warn('Ошибка плеера:', error);
+            status.textContent = error.name === 'NotAllowedError'
+                ? 'Браузер заблокировал запуск. Нажмите ▶ на самом видео.'
+                : error.message + '. Повторите попытку.';
+            return false;
+        }
+    }
+
+    function questionPlayer(q) {
+        const video = getVideoForQuestion(q);
+        return document.getElementById('video_' + q.videoId) || video?.closest('.video') || video;
     }
 
     // ---------------------------------------------------------
@@ -495,30 +550,10 @@
     async function jumpToVideoEnd() {
         const q = questions[currentQuestionIndex];
         if (!q) return;
-        const video = getVideoForQuestion(q);
-        if (!video) {
-            log.warn('Не найдено видео для финального прыжка');
-            return;
+        if (await playVideo(questionPlayer(q), 'end')) {
+            isAtVideoEnd = true;
+            updatePanel();
         }
-        const jumpSeconds = Number.isFinite(CONFIG.finalJumpSeconds) ? CONFIG.finalJumpSeconds : 2;
-        let target = 0;
-        if (Number.isFinite(video.duration) && video.duration > 0) {
-            target = Math.max(0, video.duration - jumpSeconds);
-        } else {
-            target = 0;
-        }
-        try {
-            const wasPlaying = !video.paused;
-            video.currentTime = target;
-            if (wasPlaying && video.paused) {
-                await video.play().catch(() => {});
-            }
-            log.info(`Финальный прыжок: currentTime = ${target.toFixed(2)}s (duration = ${video.duration})`);
-        } catch (e) {
-            log.warn('Ошибка финального прыжка:', e);
-        }
-        isAtVideoEnd = true;
-        updatePanel();
     }
 
     function navigateRelative(direction, autoScroll = true) {
@@ -560,18 +595,7 @@
         showProblem(problem);
         if (autoScroll) scrollToProblem(problem);
 
-        const video = getVideoForQuestion(question);
-        if (video) {
-            try {
-                const wasPlaying = !video.paused;
-                await seekVideo(video, question.time);
-                if (wasPlaying && video.paused) {
-                    await video.play().catch(() => {});
-                }
-            } catch (error) {
-                log.warn('Ошибка перемотки:', error);
-            }
-        }
+        await playVideo(questionPlayer(question), question.time + CONFIG.seekOffset);
         problem.classList.add('quiz-navigator-highlight');
         setTimeout(() => problem.classList.remove('quiz-navigator-highlight'), 3000);
         updatePanel();
@@ -581,7 +605,44 @@
     // Создание панели
     // ---------------------------------------------------------
 
+    function createVideoControls(content, players) {
+        const select = document.createElement('select');
+        select.style.cssText = 'width:100%;margin-bottom:10px;color:#222;background:white;';
+        players.forEach((player, index) => {
+            const title = player.closest('.xblock')?.querySelector('h3')?.textContent.trim();
+            select.add(new Option(title || 'Видео ' + (index + 1), index));
+        });
+        content.appendChild(select);
+        const run = target => {
+            const player = players[select.selectedIndex];
+            player.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            playVideo(player, target);
+        };
+        function button(label, handler) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = label;
+            btn.style.cssText = 'cursor:pointer;background:#2d2d44;color:white;padding:7px;border:0;border-radius:5px;margin:3px;';
+            btn.addEventListener('click', handler);
+            content.appendChild(btn);
+        }
+        button('▶ Воспроизвести', () => run(null));
+        const seconds = document.createElement('input');
+        seconds.type = 'number';
+        seconds.min = '0';
+        seconds.value = '0';
+        seconds.setAttribute('aria-label', 'Позиция в секундах');
+        seconds.style.cssText = 'width:70px;color:#222;background:white;';
+        content.appendChild(seconds);
+        button('Перейти (с)', () => {
+            if (seconds.value !== '' && seconds.reportValidity()) run(seconds.valueAsNumber);
+        });
+        button('Финал ▶', () => run('end'));
+    }
+
     function createPanel() {
+        const players = [...document.querySelectorAll(playerSelector)];
+        if (!questions.length && !players.length) return;
         const oldPanel = document.getElementById(CONFIG.panelId);
         if (oldPanel) oldPanel.remove();
 
@@ -601,7 +662,7 @@
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                 <div style="display:flex;align-items:center;gap:8px;min-width:0;">
                     <strong style="font-size:15px;color:#ffd93d;white-space:nowrap;">🎯 Navigator PRO</strong>
-                    <span style="font-size:11px;color:#888;white-space:nowrap;">${questions.length} вопросов</span>
+                    <span style="font-size:11px;color:#bbb;white-space:nowrap;">${questions.length ? questions.length + ' вопросов' : 'Видео без вопросов'}</span>
                 </div>
 
                 <div style="display:flex;align-items:center;gap:5px;">
@@ -623,11 +684,17 @@
         `;
         panel.appendChild(header);
 
+        const status = document.createElement('div');
+        status.id = 'quiz-video-status';
+        status.setAttribute('role', 'status');
+        status.style.color = '#ffd93d';
+        panel.appendChild(status);
+
         const content = document.createElement('div');
         content.id = 'quiz-nav-content';
         panel.appendChild(content);
 
-        let isCollapsed = true;
+        let isCollapsed = questions.length > 0;
         content.style.display = 'none';
         panel.style.width = 'auto';
         panel.style.maxWidth = 'calc(100vw - 40px)';
@@ -638,7 +705,7 @@
 
         const updateCollapseState = () => {
             content.style.display = isCollapsed ? 'none' : 'block';
-            compactControls.style.display = isCollapsed ? 'flex' : 'none';
+            compactControls.style.display = isCollapsed && questions.length ? 'flex' : 'none';
             collapseBtn.textContent = isCollapsed ? '+' : '−';
             collapseBtn.title = isCollapsed ? 'Развернуть панель' : 'Свернуть панель';
             panel.style.width = isCollapsed ? 'auto' : '500px';
@@ -667,7 +734,8 @@
 
         updateCollapseState();
         document.body.appendChild(panel);
-        updatePanel();
+        if (questions.length) updatePanel();
+        else createVideoControls(content, players);
     }
 
     // ---------------------------------------------------------
@@ -766,7 +834,11 @@
 
         const infoBar = document.createElement('div');
         infoBar.style.cssText = `display: flex; gap: 8px; margin-bottom: 10px; padding: 6px 10px; background: #16213e; border-radius: 6px; font-size: 11px; color: #888; align-items: center;`;
-        infoBar.innerHTML = `<span>🔄 Видео не останавливается</span><span style="margin-left:auto;">Стоп после 1-го успеха: <b style="color:#4ade80;">${CONFIG.stopOnFirstCorrect ? 'ДА' : 'НЕТ'}</b></span>`;
+        infoBar.innerHTML = `<span>Стоп после 1-го успеха: <b style="color:#4ade80;">${CONFIG.stopOnFirstCorrect ? 'ДА' : 'НЕТ'}</b></span>`;
+        const playBtn = document.createElement('button');
+        playBtn.textContent = '▶ Воспроизвести';
+        playBtn.addEventListener('click', () => playVideo(questionPlayer(questions[currentQuestionIndex])));
+        infoBar.appendChild(playBtn);
         content.appendChild(infoBar);
 
         const nav = document.createElement('div');
@@ -951,12 +1023,5 @@
     `;
     document.head.appendChild(style);
 
-    setTimeout(() => {
-        createPanel();
-        if (questions.length > 0) {
-            log.success(`Скрипт загружен. Найдено вопросов: ${questions.length}`);
-            updatePanel();
-        }
-    }, 500);
-
+    createPanel();
 })();
